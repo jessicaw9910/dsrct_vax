@@ -192,6 +192,7 @@ class GeneInfo(BaseModel):
                 mapping = self._map_to_transcript(obj_iso, build)
                 if mapping is not None:
                     obj_iso.dict_build[build] = mapping
+            self._snap_split_codons(build)
             for obj_iso in self.dict_isoforms.values():
                 if build not in obj_iso.dict_build:
                     obj_iso.dict_build[build] = self._project(obj_iso, build)
@@ -285,6 +286,63 @@ class GeneInfo(BaseModel):
             dict_idx2exon=dict_exon,
             dict_idx2codon=dict_codon,
         )
+
+    def _snap_split_codons(self, build: str) -> None:
+        """Move split-codon residues onto the column of a matching unsplit codon.
+
+        A codon split across a splice junction is keyed on its middle base, which an
+        alternative splice site can share with a different residue: WT1 -KTS ``G``
+        (``G|GT``) shares its last two bases with +KTS ``S`` (``AG|T``) but its first
+        with +KTS ``G``. If a transcript-backed isoform has an unsplit codon for the
+        same amino acid sharing a base with the split one, the split residue takes
+        that codon's key and exon label, provided the isoform's keys stay in
+        transcription order. Codons are unchanged.
+
+        Parameters:
+        -----------
+        build : str
+            Genome build whose transcript-backed mappings are updated in place.
+
+        Returns:
+        --------
+        None
+        """
+        list_mapped = [
+            (obj_iso.seq, obj_iso.dict_build[build])
+            for obj_iso in self.dict_isoforms.values()
+            if build in obj_iso.dict_build
+        ]
+        # (base, amino acid) -> (key, exon) of an unsplit codon containing that base
+        dict_base2col: dict[tuple[int, str], tuple[float, str]] = {}
+        for seq, mapping in list_mapped:
+            for idx, codon in mapping.dict_idx2codon.items():
+                if max(codon) - min(codon) == 2:
+                    for pos in codon:
+                        dict_base2col.setdefault(
+                            (pos, seq[idx - 1]),
+                            (mapping.dict_idx2key[idx], mapping.dict_idx2exon[idx]),
+                        )
+        int_dir = 1 if self.strand == "+" else -1
+        for seq, mapping in list_mapped:
+            dict_key = mapping.dict_idx2key
+            for idx, codon in mapping.dict_idx2codon.items():
+                if max(codon) - min(codon) == 2:
+                    continue
+                list_col = [
+                    dict_base2col[(pos, seq[idx - 1])]
+                    for pos in codon
+                    if (pos, seq[idx - 1]) in dict_base2col
+                ]
+                if not list_col:
+                    continue
+                float_key, str_exon = list_col[0]
+                float_prev, float_next = dict_key.get(idx - 1), dict_key.get(idx + 1)
+                if float_prev is not None and (float_key - float_prev) * int_dir <= 0:
+                    continue
+                if float_next is not None and (float_next - float_key) * int_dir <= 0:
+                    continue
+                dict_key[idx] = float_key
+                mapping.dict_idx2exon[idx] = str_exon
 
     def _project(self, obj_iso: IsoformInfo, build: str) -> IsoformMapping:
         """Map an isoform with no transcript by aligning it to a mapped isoform.
